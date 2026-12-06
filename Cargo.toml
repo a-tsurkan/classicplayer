@@ -1,0 +1,26 @@
+[package]
+name = "classicplayer"
+version = "0.1.0"
+edition = "2024"
+description = "Media Player Classic–style video player on libmpv"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+ab_glyph = "0.2.32"
+dirs = "7.0.0"
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui_glow = "0.38.0"
+epaint_default_fonts = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+trash = "5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSBundle", "NSError", "NSAppleEventManager", "NSAppleEventDescriptor", "NSNotification", "NSString", "NSURL", "NSOperation", "block2"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

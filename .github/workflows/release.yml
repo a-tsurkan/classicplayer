@@ -1,0 +1,110 @@
+# Builds ClassicPlayer for Linux, Windows and macOS. A pushed tag `v*` publishes a GitHub release
+# with the three packages; a manual run (Actions → Release → Run workflow) only builds them.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libmpv
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv-dev libxkbcommon-dev libwayland-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked -- --skip every_graph_builds
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          d=ClassicPlayer-linux-x86_64
+          mkdir "$d"
+          cp target/release/classicplayer packaging/linux/* README.md FEATURES.md LICENSE "$d/"
+          tar czf "$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: ClassicPlayer-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Get libmpv (shinchiro/mpv-winbuild-cmake) and make an MSVC import library
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern "mpv-dev-x86_64-2*.7z" --output mpv-dev.7z
+          7z x mpv-dev.7z -ompv | Out-Null
+          $dll = Get-ChildItem mpv -Filter "libmpv*.dll" | Select-Object -First 1
+          $names = dumpbin /exports $dll.FullName |
+            Select-String '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]{8}\s+(\S+)' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value }
+          Set-Content mpv\mpv.def (@("EXPORTS") + $names)
+          lib /nologo /def:mpv\mpv.def /name:$($dll.Name) /machine:x64 /out:mpv\mpv.lib
+          "MPV_LIB_DIR=$PWD\mpv" >> $env:GITHUB_ENV
+          "MPV_DLL=$($dll.FullName)" >> $env:GITHUB_ENV
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $d = "ClassicPlayer-windows-x86_64"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target\release\classicplayer.exe, $env:MPV_DLL, README.md, FEATURES.md, LICENSE $d
+          Compress-Archive $d "$d.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: ClassicPlayer-windows-x86_64.zip
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libmpv
+        run: brew install mpv
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./build_macos_app.sh
+      - name: Package
+        run: ditto -c -k --keepParent build/ClassicPlayer.app ClassicPlayer-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: ClassicPlayer-macos-arm64.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "ClassicPlayer $GITHUB_REF_NAME" \
+              --notes-file packaging/release-notes.md
+          fi

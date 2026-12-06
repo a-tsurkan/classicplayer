@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ClassicPlayer
+GenericName=Media Player
+Comment=Media Player Classic–style player on libmpv
+Exec=classicplayer %U
+Icon=classicplayer
+Terminal=false
+Categories=AudioVideo;Video;Audio;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/avi;video/quicktime;video/mpeg;video/mp2t;video/x-ms-wmv;video/x-ms-asf;video/x-flv;video/ogg;video/3gpp;video/3gpp2;video/x-m4v;video/vnd.rn-realvideo;video/dv;video/x-ogm+ogg;application/vnd.rn-realmedia;audio/mpeg;audio/mp4;audio/x-m4a;audio/aac;audio/flac;audio/x-flac;audio/ogg;audio/opus;audio/x-vorbis+ogg;audio/wav;audio/x-wav;audio/x-ms-wma;audio/x-ape;audio/x-wavpack;audio/ac3;audio/x-matroska;audio/x-aiff;audio/x-mpegurl;audio/x-scpls;
