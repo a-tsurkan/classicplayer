@@ -12,6 +12,7 @@ use eframe::glow;
 
 use crate::app::{ASPECTS, FPS_TARGETS, FrameMode, PlayerApp, SPEEDS, format_time, framebuffer_from_id};
 use crate::commands::Cmd;
+use crate::epg;
 use crate::media;
 use crate::player::{LoopMode, State};
 use crate::settings::OnTop;
@@ -44,8 +45,14 @@ impl PlayerApp {
                 Panel::bottom("seekbar").show(ui, |ui| self.seek_bar(ui));
             }
         }
-        if self.settings.show_playlist && !(fs && self.settings.hide_playlist_fullscreen) {
+        // In full screen the playlist is either pinned (Playlist toggled on there) or slides in
+        // over the picture when the pointer reaches the right edge.
+        let pinned = self.settings.show_playlist && !(fs && self.settings.hide_playlist_fullscreen);
+        if pinned {
             Panel::right("playlist").resizable(true).default_size(280.0).show(ui, |ui| self.playlist_ui(ui));
+        }
+        if self.settings.show_guide && (!fs || pinned) && self.is_iptv() {
+            Panel::right("guide").resizable(true).default_size(300.0).show(ui, |ui| self.guide_ui(ui));
         }
         let video = CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))
@@ -74,7 +81,57 @@ impl PlayerApp {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
+        if fs && !pinned {
+            self.fullscreen_side(&ctx, video);
+        } else {
+            self.fs_side = None;
+        }
         self.osd_ui(&ctx, video);
+    }
+
+    /// Full screen: the playlist (and the program guide of an IPTV list) over the right side of
+    /// the picture while the pointer is at the right edge or over them.
+    fn fullscreen_side(&mut self, ctx: &egui::Context, video: Rect) {
+        let pointer = ctx.pointer_latest_pos();
+        let moving = ctx.input(|i| i.pointer.time_since_last_movement()) < 2.5;
+        let at_edge = moving && pointer.is_some_and(|p| p.x >= video.max.x - 12.0 && video.contains(p));
+        let over = pointer.zip(self.fs_side).is_some_and(|(p, r)| r.expand(12.0).contains(p));
+        let busy = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
+        if !(at_edge || self.fs_side.is_some() && (over || busy)) {
+            self.fs_side = None;
+            return;
+        }
+        let guide = self.settings.show_guide && self.is_iptv();
+        let playlist_width = 300.0_f32.min(video.width() * 0.45);
+        let guide_width = if guide { 320.0_f32.min(video.width() * 0.4) } else { 0.0 };
+        let height = (video.height() - self.controls_height - 24.0).max(200.0);
+        let width = playlist_width + guide_width + if guide { 12.0 } else { 0.0 };
+        let margin = 8.0;
+        let origin = Pos2::new(video.max.x - width - 2.0 * margin, video.min.y);
+        let area = egui::Area::new(egui::Id::unique("fs-side"))
+            .fixed_pos(origin)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::NONE.fill(Color32::from_black_alpha(225)).inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_height(height);
+                    ui.horizontal_top(|ui| {
+                        if guide {
+                            ui.allocate_ui_with_layout(Vec2::new(guide_width, height), Layout::top_down(Align::Min), |ui| {
+                                ui.set_min_size(Vec2::new(guide_width, height));
+                                self.guide_ui(ui);
+                            });
+                            ui.separator();
+                        }
+                        ui.allocate_ui_with_layout(Vec2::new(playlist_width, height), Layout::top_down(Align::Min), |ui| {
+                            ui.set_min_size(Vec2::new(playlist_width, height));
+                            self.playlist_ui(ui);
+                        });
+                    });
+                });
+            });
+        self.fs_side = Some(area.response.rect);
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     // ------------------------------------------------------------------ menu helpers
@@ -161,6 +218,8 @@ impl PlayerApp {
         self.check(ui, Cmd::ToggleStats, "Statistics", stats);
         self.check(ui, Cmd::ToggleStatus, "Status", status);
         self.check(ui, Cmd::TogglePlaylist, "Playlist", playlist);
+        let guide = self.settings.show_guide;
+        self.check(ui, Cmd::ToggleGuide, "Program Guide (IPTV)", guide);
         ui.separator();
         ui.menu_button("Presets", |ui| {
             self.item(ui, Cmd::PresetMinimal, "Minimal");
@@ -219,12 +278,12 @@ impl PlayerApp {
     }
 
     fn visualization_menu(&mut self, ui: &mut Ui) {
-        let mut stylish_header = false;
+        let mut group = Visualization::Off.group();
         for mode in Visualization::ALL {
-            if mode.is_stylish() && !stylish_header {
-                stylish_header = true;
+            if mode.group() != group {
+                group = mode.group();
                 ui.separator();
-                ui.label(RichText::new("Stylish").small().weak());
+                ui.label(RichText::new(group.label()).small().weak());
             }
             if ui.button(checked_label(mode.label(), self.settings.visualization == mode)).clicked() {
                 self.set_visualization(mode);
@@ -477,6 +536,16 @@ impl PlayerApp {
                 self.open_favorite(&favorite);
             }
         }
+        if !self.settings.favorite_channels.is_empty() {
+            ui.separator();
+            ui.menu_button("Channels", |ui| {
+                for channel in self.settings.favorite_channels.clone() {
+                    if ui.button(format!("★ {}", channel.title)).on_hover_text(&channel.source).clicked() {
+                        self.open_favorite_channel(&channel);
+                    }
+                }
+            });
+        }
     }
 
     fn help_menu(&mut self, ui: &mut Ui) {
@@ -512,7 +581,7 @@ impl PlayerApp {
     // ------------------------------------------------------------------ seek bar & controls
 
     fn seek_bar(&mut self, ui: &mut Ui) {
-        let duration = self.player.duration;
+        let (playing_at, duration) = self.timeline();
         let enabled = self.has_media() && duration > 0.0;
         let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), sense);
@@ -531,7 +600,7 @@ impl PlayerApp {
             let r = Rect::from_min_max(Pos2::new(x_of(a), rect.top() + 2.0), Pos2::new(x_of(b), rect.bottom() - 2.0));
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(230, 170, 40, 70));
         }
-        let position = self.seek_drag.unwrap_or(self.player.position);
+        let position = self.seek_drag.unwrap_or(playing_at);
         painter.rect_filled(Rect::from_min_max(track.min, Pos2::new(x_of(position), track.max.y)), 3.0, accent);
         for chapter in self.player.chapters.iter().filter(|c| c.time > 0.5) {
             let x = x_of(chapter.time);
@@ -547,20 +616,24 @@ impl PlayerApp {
             let t = time_at(p.x);
             if response.dragged() {
                 if self.seek_drag.is_none_or(|old| (old - t).abs() > 0.05) {
-                    self.player.seek_to(t, false);
+                    self.seek_timeline(t, false);
                 }
                 self.seek_drag = Some(t);
             }
             if response.drag_stopped() || response.clicked() {
                 self.seek_drag = None;
-                self.player.seek_to(t, true);
+                self.seek_timeline(t, true);
             }
         }
         if let Some(p) = response.hover_pos() {
             let t = time_at(p.x);
             let chapter = self.player.chapters.iter().rev().find(|c| c.time <= t).map(|c| c.title.clone());
+            let clock = self.archive.as_ref().map(|a| epg::clock(a.start + t as i64));
             response.on_hover_ui_at_pointer(|ui| {
                 ui.label(RichText::new(format_time(t)).monospace());
+                if let Some(clock) = clock {
+                    ui.label(RichText::new(clock).small());
+                }
                 if let Some(c) = chapter {
                     ui.label(RichText::new(c).small());
                 }
@@ -576,6 +649,29 @@ impl PlayerApp {
         };
         let response = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            // Fit the bar to the window: groups are dropped by priority and the volume slider
+            // shrinks, so the right-aligned volume never overlaps the buttons.
+            const BUTTON: f32 = 28.0; // icon + spacing
+            const SEPARATOR: f32 = 8.0;
+            const SLIDER_MIN: f32 = 44.0;
+            const SLIDER_MAX: f32 = 90.0;
+            let available = ui.available_width();
+            let boost = self.player.boost > 0.0;
+            let right_min = BUTTON + SLIDER_MIN + 8.0;
+            let mut left = 3.0 * BUTTON;
+            let mut fits = |width: f32| {
+                let ok = left + width + right_min <= available;
+                if ok {
+                    left += width;
+                }
+                ok
+            };
+            let show_nav = fits(SEPARATOR + 4.0 * BUTTON);
+            let show_tools = fits(SEPARATOR + 2.0 * BUTTON);
+            let show_frame = fits(SEPARATOR + 2.0 * BUTTON);
+            let show_boost = boost && fits(40.0);
+            let slider_width = (available - left - BUTTON - 10.0).clamp(0.0, SLIDER_MAX);
+
             let state = self.player.state();
             let buttons = [
                 (Glyph::Play, "Play", Cmd::PlayPause, state == State::Playing),
@@ -591,41 +687,53 @@ impl PlayerApp {
                     }
                 }
             }
-            ui.separator();
-            for (glyph, text, cmd) in [
-                (Glyph::Previous, "Previous", Cmd::Previous),
-                (Glyph::Rewind, "Jump Backward", Cmd::SeekBackMed),
-                (Glyph::Forward, "Jump Forward", Cmd::SeekFwdMed),
-                (Glyph::Next, "Next", Cmd::Next),
-            ] {
-                if icon(ui, glyph, &tip(self, text, cmd), false) {
-                    self.execute(&ctx, cmd);
+            if show_nav {
+                ui.separator();
+                for (glyph, text, cmd) in [
+                    (Glyph::Previous, "Previous", Cmd::Previous),
+                    (Glyph::Rewind, "Jump Backward", Cmd::SeekBackMed),
+                    (Glyph::Forward, "Jump Forward", Cmd::SeekFwdMed),
+                    (Glyph::Next, "Next", Cmd::Next),
+                ] {
+                    if icon(ui, glyph, &tip(self, text, cmd), false) {
+                        self.execute(&ctx, cmd);
+                    }
                 }
             }
-            ui.separator();
-            for (glyph, text, cmd) in
-                [(Glyph::StepBack, "Frame Step Back", Cmd::FrameBack), (Glyph::StepForward, "Frame Step", Cmd::FrameStep)]
-            {
-                if icon(ui, glyph, &tip(self, text, cmd), false) {
-                    self.execute(&ctx, cmd);
+            if show_frame {
+                ui.separator();
+                for (glyph, text, cmd) in
+                    [(Glyph::StepBack, "Frame Step Back", Cmd::FrameBack), (Glyph::StepForward, "Frame Step", Cmd::FrameStep)]
+                {
+                    if icon(ui, glyph, &tip(self, text, cmd), false) {
+                        self.execute(&ctx, cmd);
+                    }
                 }
             }
-            ui.separator();
-            let playlist = self.settings.show_playlist;
-            if icon(ui, Glyph::Playlist, &tip(self, "Playlist", Cmd::TogglePlaylist), playlist) {
-                self.execute(&ctx, Cmd::TogglePlaylist);
+            if show_tools {
+                ui.separator();
+                let playlist = self.settings.show_playlist;
+                if icon(ui, Glyph::Playlist, &tip(self, "Playlist", Cmd::TogglePlaylist), playlist) {
+                    self.execute(&ctx, Cmd::TogglePlaylist);
+                }
+                let pinned = self.settings.on_top == OnTop::Always;
+                if icon(ui, Glyph::Pin(pinned), &tip(self, "Always on Top", Cmd::OnTopAlways), pinned) {
+                    self.execute(&ctx, Cmd::OnTopAlways);
+                }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.player.boost > 0.0 {
+                if show_boost {
                     ui.label(RichText::new(format!("+{}%", self.player.boost.round())).small().weak())
                         .on_hover_text("Volume boost");
                 }
-                ui.spacing_mut().slider_width = 90.0;
-                let mut volume = self.player.volume;
-                let slider = ui.add(Slider::new(&mut volume, 0.0..=1.0).show_value(false));
-                if slider.on_hover_text(format!("Volume {}%", (self.player.volume * 100.0).round())).changed() {
-                    self.set_volume(volume, false);
+                if slider_width >= SLIDER_MIN {
+                    ui.spacing_mut().slider_width = slider_width;
+                    let mut volume = self.player.volume;
+                    let slider = ui.add(Slider::new(&mut volume, 0.0..=1.0).show_value(false));
+                    if slider.on_hover_text(format!("Volume {}%", (self.player.volume * 100.0).round())).changed() {
+                        self.set_volume(volume, false);
+                    }
                 }
                 let speaker = if self.player.muted || self.player.volume == 0.0 {
                     Glyph::Speaker(0)
@@ -679,8 +787,8 @@ impl PlayerApp {
         ui.horizontal(|ui| {
             ui.add(Label::new(RichText::new(self.status_text()).small().weak()).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let duration = self.player.duration;
-                let t = self.seek_drag.unwrap_or(self.player.position);
+                let (position, duration) = self.timeline();
+                let t = self.seek_drag.unwrap_or(position);
                 let text = if !self.has_media() {
                     "--:--:-- / --:--:--".to_string()
                 } else if duration <= 0.0 {
@@ -717,7 +825,16 @@ impl PlayerApp {
         if self.info_cache.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             let mut rows = Vec::new();
             if let Some(source) = &self.player.source {
-                rows.push(("File", media::display_name(source)));
+                match (&self.archive, self.playlist.meta_of(source).and_then(|m| m.title.clone())) {
+                    (Some(_), _) => rows.push(("Archive", self.source_title().unwrap_or_default())),
+                    (None, Some(title)) => {
+                        rows.push(("Channel", title));
+                        if let Some(p) = self.playlist.current.and_then(|i| self.programme_now(i)) {
+                            rows.push(("Now", format!("{}–{} {}", epg::clock(p.start), epg::clock(p.stop), p.title)));
+                        }
+                    }
+                    (None, None) => rows.push(("File", media::display_name(source))),
+                }
                 rows.extend(self.player.info());
                 if self.player.duration > 0.0 {
                     rows.push(("Duration", format_time(self.player.duration)));
@@ -755,6 +872,9 @@ impl PlayerApp {
                     ui.separator();
                     if ui.button("Open Playlist…").clicked() {
                         self.open_playlist_dialog();
+                    }
+                    if ui.button("Open Playlist URL (IPTV)…").clicked() {
+                        self.dialogs.url = Some(String::new());
                     }
                     if ui.add_enabled(!self.playlist.is_empty(), Button::new("Save Playlist…")).clicked() {
                         self.save_playlist_dialog();
@@ -799,25 +919,122 @@ impl PlayerApp {
             Remove(usize),
             Move(usize, bool),
             Reveal(usize),
+            Favorite(usize),
+            Guide(usize),
         }
         let mut action = None;
+        // Search, IPTV groups and favorite channels, once the list is long enough to need them.
+        let has_groups = !self.playlist.groups.is_empty();
+        let iptv = self.is_iptv();
+        if has_groups || iptv || self.playlist.len() > 30 || !self.playlist_filter.is_empty() {
+            ui.horizontal(|ui| {
+                if has_groups || iptv {
+                    let label = if self.playlist_favorites {
+                        "★ Favorites".to_owned()
+                    } else {
+                        self.playlist_group.clone().unwrap_or_else(|| "All channels".into())
+                    };
+                    egui::ComboBox::from_id_salt("playlist-group")
+                        .selected_text(label)
+                        .width(ui.available_width().min(140.0))
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            let all = !self.playlist_favorites && self.playlist_group.is_none();
+                            if ui.selectable_label(all, "All channels").clicked() {
+                                self.playlist_favorites = false;
+                                self.playlist_group = None;
+                            }
+                            if ui.selectable_label(self.playlist_favorites, "★ Favorites").clicked() {
+                                self.playlist_favorites = true;
+                                self.playlist_group = None;
+                            }
+                            if has_groups {
+                                ui.separator();
+                            }
+                            for group in &self.playlist.groups {
+                                let selected = !self.playlist_favorites && self.playlist_group.as_ref() == Some(group);
+                                if ui.selectable_label(selected, group).clicked() {
+                                    self.playlist_favorites = false;
+                                    self.playlist_group = Some(group.clone());
+                                }
+                            }
+                        });
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.playlist_filter)
+                        .hint_text("Search")
+                        .desired_width(ui.available_width()),
+                );
+            });
+            if self.playlist_group.as_ref().is_some_and(|g| !self.playlist.groups.contains(g)) {
+                self.playlist_group = None;
+            }
+        }
+        // Rows shown: indices into the playlist, cached until the list, search, group or favorites change.
+        let key = (
+            self.playlist.revision,
+            self.playlist_filter.clone(),
+            self.playlist_group.clone(),
+            self.playlist_favorites,
+            self.favorites_revision,
+        );
+        if self.playlist_view.0 != key {
+            let needle = self.playlist_filter.trim().to_lowercase();
+            let group = self.playlist_group.as_deref();
+            let rows = (0..self.playlist.len())
+                .filter(|&i| group.is_none() || self.playlist.group_of(i) == group)
+                .filter(|&i| !self.playlist_favorites || self.is_favorite_channel(&self.playlist.items[i]))
+                .filter(|&i| needle.is_empty() || self.playlist.title(&self.playlist.items[i]).to_lowercase().contains(&needle))
+                .collect();
+            self.playlist_view = (key, rows);
+        }
+        let rows = std::mem::take(&mut self.playlist_view.1);
+
         let scroll = std::mem::take(&mut self.scroll_playlist);
         let current = self.playlist.current;
         let selection = self.playlist_selection;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, source) in self.playlist.items.iter().enumerate() {
+        let row_height = ui.spacing().interact_size.y;
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if scroll {
+            if let Some(pos) = current.and_then(|c| rows.iter().position(|&i| i == c)) {
+                let spacing = ui.spacing().item_spacing.y;
+                let offset = pos as f32 * (row_height + spacing) - ui.available_height() / 2.0;
+                area = area.vertical_scroll_offset(offset.max(0.0));
+            }
+        }
+        area.show_rows(ui, row_height, rows.len(), |ui, range| {
+            for &i in &rows[range] {
+                let source = &self.playlist.items[i];
                 let is_current = current == Some(i);
-                let text = format!("{}{}. {}", if is_current { "▶ " } else { "" }, i + 1, media::display_name(source));
+                let title = self.playlist.title(source);
+                let favorite = iptv && self.is_favorite_channel(source);
+                let text = format!(
+                    "{}{}. {}{}",
+                    if is_current { "▶ " } else { "" },
+                    i + 1,
+                    if favorite { "★ " } else { "" },
+                    title
+                );
                 let mut rich = RichText::new(text);
                 if is_current {
                     rich = rich.strong();
                 }
-                let response = ui
-                    .add(Button::selectable(selection == Some(i) || is_current && selection.is_none(), rich).truncate())
-                    .on_hover_text(source);
-                if is_current && scroll {
-                    response.scroll_to_me(Some(Align::Center));
-                }
+                let button = Button::selectable(selection == Some(i) || is_current && selection.is_none(), rich)
+                    .truncate()
+                    .min_size(egui::vec2(0.0, row_height));
+                let response = ui.add(button);
+                let response = if iptv {
+                    let mut tip = title.clone();
+                    if let Some(group) = self.playlist.meta_of(source).and_then(|m| m.group.as_deref()) {
+                        tip.push_str(&format!("\n{group}"));
+                    }
+                    if let Some(p) = self.programme_now(i) {
+                        tip.push_str(&format!("\n\nNow: {}–{} {}", epg::clock(p.start), epg::clock(p.stop), p.title));
+                    }
+                    response.on_hover_text(tip)
+                } else {
+                    response.on_hover_text(source)
+                };
                 if response.clicked() {
                     self.playlist_selection = Some(i);
                 }
@@ -843,6 +1060,16 @@ impl PlayerApp {
                     if ui.button("Copy Path").clicked() {
                         ui.ctx().copy_text(source.clone());
                     }
+                    if iptv {
+                        ui.separator();
+                        let label = if favorite { "Remove from Favorite Channels" } else { "Add to Favorite Channels" };
+                        if ui.button(label).clicked() {
+                            action = Some(Action::Favorite(i));
+                        }
+                        if ui.button("Program Guide").clicked() {
+                            action = Some(Action::Guide(i));
+                        }
+                    }
                     ui.separator();
                     if ui.button("Remove").clicked() {
                         action = Some(Action::Remove(i));
@@ -850,6 +1077,7 @@ impl PlayerApp {
                 });
             }
         });
+        self.playlist_view.1 = rows;
 
         // Keyboard inside the playlist: Delete removes, Enter plays, ⌥↑/⌥↓ reorder.
         if ui.ui_contains_pointer() && !ui.ctx().egui_wants_keyboard_input() {
@@ -877,7 +1105,248 @@ impl PlayerApp {
             }
             Some(Action::Move(i, up)) => self.playlist_selection = self.playlist.move_item(i, up),
             Some(Action::Reveal(i)) => crate::system::reveal(&self.playlist.items[i]),
+            Some(Action::Favorite(i)) => {
+                let source = self.playlist.items[i].clone();
+                self.toggle_favorite_channel(&source);
+            }
+            Some(Action::Guide(i)) => {
+                self.playlist_selection = Some(i);
+                self.settings.show_guide = true;
+                self.settings.save();
+            }
             None => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ program guide panel
+
+    fn guide_ui(&mut self, ui: &mut Ui) {
+        let index = self.playlist_selection.filter(|&i| i < self.playlist.len()).or(self.playlist.current);
+        let Some(index) = index else {
+            ui.weak("Choose a channel in the playlist");
+            return;
+        };
+        if self.guide_channel != Some(index) {
+            self.guide_channel = Some(index);
+            self.guide_day = 0;
+            self.guide_scroll = true;
+        }
+        let source = self.playlist.items[index].clone();
+        let (meta, origin) = self.channel_meta(&source);
+        let now = epg::now();
+        let live = self.playlist.current == Some(index) && self.archive.is_none() && self.has_media();
+
+        ui.horizontal(|ui| {
+            let favorite = self.is_favorite_channel(&source);
+            let star = ui
+                .add(Button::new(if favorite { "★" } else { "☆" }).frame(false))
+                .on_hover_text(if favorite { "Remove from favorite channels" } else { "Add to favorite channels" });
+            if star.clicked() {
+                self.toggle_favorite_channel(&source);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = Button::new(RichText::new("● Live").color(if live { Color32::from_rgb(230, 70, 60) } else { Color32::GRAY }));
+                if ui.add_enabled(!live, button).on_hover_text("Watch the channel live").clicked() {
+                    self.play_index(index);
+                }
+                ui.add(Label::new(RichText::new(self.playlist.title(&source)).strong()).truncate());
+            });
+        });
+        let days = epg::archive_days(&meta);
+        ui.horizontal(|ui| {
+            let mode = meta.catchup.as_deref().unwrap_or("");
+            let note = match origin {
+                _ if days == 0 => "No archive".to_owned(),
+                Some(crate::app::ArchiveOrigin::Guessed) => format!("Archive: {days} days ({mode}, guessed)"),
+                Some(crate::app::ArchiveOrigin::Manual) => format!("Archive: {days} days ({mode}, set here)"),
+                _ => format!("Archive: {days} days ({mode})"),
+            };
+            ui.label(RichText::new(note).small().weak());
+            if let Some(host) = epg::host(&source) {
+                ui.menu_button(RichText::new("⚙").small(), |ui| self.archive_menu(ui, &host, days));
+            }
+        });
+        ui.separator();
+
+        let Some(programmes) = self.programmes(index).map(<[_]>::to_vec) else {
+            if self.guide_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading program guide…");
+                });
+            } else {
+                let text = match (&self.guide_error, &self.guide) {
+                    (Some(e), _) => format!("No program guide: {e}"),
+                    (None, Some(_)) => "The program guide has nothing for this channel.".into(),
+                    (None, None) => "This playlist names no program guide.".into(),
+                };
+                ui.label(RichText::new(text).weak());
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Program guide (XMLTV) address:").small());
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.settings.epg_url)
+                    .hint_text("https://…/guide.xml.gz")
+                    .desired_width(ui.available_width()),
+            );
+            // The address is kept in the settings and used for every IPTV playlist.
+            if field.changed() {
+                self.settings.save();
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(!self.guide_loading, Button::new("Load Guide")).clicked() || enter {
+                self.settings.save();
+                self.load_guide();
+            }
+            return;
+        };
+
+        // Days the guide covers.
+        let today = epg::day_start(0);
+        let day_of = |t: i64| (t - today).div_euclid(86_400);
+        let first = programmes.first().map_or(0, |p| day_of(p.start)).min(0);
+        let last = programmes.last().map_or(0, |p| day_of(p.start)).max(0);
+        self.guide_day = self.guide_day.clamp(first, last);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.guide_day > first, Button::new("◀")).clicked() {
+                self.guide_day -= 1;
+            }
+            if ui.add_enabled(self.guide_day < last, Button::new("▶")).clicked() {
+                self.guide_day += 1;
+            }
+            let today_button = ui.add_enabled(self.guide_day != 0, Button::new("Now"));
+            if today_button.clicked() {
+                self.guide_day = 0;
+                self.guide_scroll = true;
+            }
+            ui.label(epg::day_label(self.guide_day));
+        });
+        let (from, to) = (epg::day_start(self.guide_day), epg::day_start(self.guide_day + 1));
+        let day: Vec<epg::Programme> =
+            programmes.iter().filter(|p| p.stop > from && p.start < to).cloned().collect();
+        let scroll = std::mem::take(&mut self.guide_scroll) && self.guide_day == 0;
+        let row_height = ui.spacing().interact_size.y;
+        let accent = ui.visuals().selection.bg_fill;
+
+        enum Pick {
+            Live,
+            Archive(epg::Programme),
+        }
+        let mut pick = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if day.is_empty() {
+                ui.weak("No programmes this day");
+            }
+            for p in &day {
+                let on_air = p.is_on(now);
+                let archived = epg::in_archive(&meta, p, now);
+                let playing = self.archive.as_ref().is_some_and(|a| a.index == index && a.start == p.start)
+                    || on_air && live;
+                let mut text = RichText::new(format!("{}  {}", epg::clock(p.start), p.title));
+                if on_air {
+                    text = text.strong();
+                } else if p.start > now || !archived {
+                    text = text.weak();
+                }
+                let response = ui.add(Button::selectable(playing, text).truncate().min_size(egui::vec2(ui.available_width(), row_height)));
+                if on_air {
+                    // How far the programme on air has got.
+                    let done = ((now - p.start) as f32 / (p.stop - p.start).max(1) as f32).clamp(0.0, 1.0);
+                    let r = response.rect;
+                    let bar = Rect::from_min_size(Pos2::new(r.left(), r.bottom() - 2.0), Vec2::new(r.width() * done, 2.0));
+                    ui.painter().rect_filled(bar, 0.0, accent);
+                }
+                if on_air && scroll {
+                    response.scroll_to_me(Some(Align::Center));
+                }
+                let hint = if on_air {
+                    if archived { "Click: live · right-click: from the beginning" } else { "Click: live" }
+                } else if p.start > now {
+                    "Not on air yet"
+                } else if archived {
+                    "Click: watch from the archive"
+                } else {
+                    "Not in the archive"
+                };
+                let mut tip = format!("{}–{}  {}", epg::clock(p.start), epg::clock(p.stop), p.title);
+                if let Some(desc) = &p.desc {
+                    tip.push_str(&format!("\n\n{desc}"));
+                }
+                tip.push_str(&format!("\n\n{hint}"));
+                let response = response.on_hover_text(tip);
+                if response.clicked() {
+                    if on_air {
+                        pick = Some(Pick::Live);
+                    } else if archived {
+                        pick = Some(Pick::Archive(p.clone()));
+                    }
+                }
+                if archived {
+                    response.context_menu(|ui| {
+                        let label = if on_air { "Watch from the Beginning" } else { "Watch from the Archive" };
+                        if ui.button(label).clicked() {
+                            pick = Some(Pick::Archive(p.clone()));
+                        }
+                        if on_air && ui.button("Watch Live").clicked() {
+                            pick = Some(Pick::Live);
+                        }
+                    });
+                }
+            }
+        });
+        match pick {
+            Some(Pick::Live) => self.play_index(index),
+            Some(Pick::Archive(p)) => self.play_archive(index, p.start, p.stop, &p.title, 0.0),
+            None => {}
+        }
+        if self.guide_day == 0 {
+            ui.ctx().request_repaint_after(Duration::from_secs(30));
+        }
+    }
+
+    /// Archive mode for a provider's server, when its playlist does not say (or says wrong).
+    fn archive_menu(&mut self, ui: &mut Ui, host: &str, days: i64) {
+        ui.label(RichText::new(format!("Archive on {host}")).strong());
+        let current = self.settings.archive_modes.get(host).map(|a| a.mode.clone());
+        let mut choice: Option<Option<&str>> = None;
+        if ui.selectable_label(current.is_none(), "Automatic (playlist or address)").clicked() {
+            choice = Some(None);
+        }
+        for (mode, label) in [
+            ("flussonic", "Flussonic (…/archive-start-duration.m3u8)"),
+            ("shift", "Shift (?utc=…&lutc=…)"),
+            ("xc", "Xtream Codes (/timeshift/…)"),
+            ("off", "No archive"),
+        ] {
+            if ui.selectable_label(current.as_deref() == Some(mode), label).clicked() {
+                choice = Some(Some(mode));
+            }
+        }
+        if let Some(choice) = choice {
+            match choice {
+                None => {
+                    self.settings.archive_modes.remove(host);
+                }
+                Some(mode) => {
+                    let days = self.settings.archive_modes.get(host).map_or(days.max(1) as u32, |a| a.days);
+                    self.settings.archive_modes.insert(
+                        host.to_owned(),
+                        crate::settings::ArchiveSetting { mode: mode.to_owned(), days: days.max(1) },
+                    );
+                }
+            }
+            self.settings.save();
+        }
+        if let Some(setting) = self.settings.archive_modes.get_mut(host) {
+            if setting.mode != "off" {
+                ui.separator();
+                let changed = ui
+                    .add(egui::Slider::new(&mut setting.days, 1..=14).text("days back"))
+                    .changed();
+                if changed {
+                    self.settings.save();
+                }
+            }
         }
     }
 
@@ -886,12 +1355,13 @@ impl PlayerApp {
     fn video_area(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) -> Rect {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        self.follow_video_area(ui.ctx(), rect);
 
         if self.has_media() && self.player.has_video() {
             self.paint_video(ui, rect, frame);
         } else if self.has_media() {
             let source = self.player.source.as_deref().unwrap_or_default();
-            let name = media::display_name(source);
+            let name = self.source_title().unwrap_or_default();
             let name = if media::is_audio_only(source) { format!("♪  {name}") } else { name };
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, egui::FontId::proportional(18.0),
                               Color32::from_gray(150));
@@ -903,7 +1373,9 @@ impl PlayerApp {
 
         let ctx = ui.ctx().clone();
         // Click acts immediately; the second click of a double click undoes it and toggles full screen.
-        if response.double_clicked() {
+        if self.fullscreen_settling() {
+            // A stray click from the full screen transition.
+        } else if response.double_clicked() {
             if self.has_media() {
                 self.player.toggle_pause();
                 self.toggle_fullscreen(&ctx);
@@ -938,10 +1410,49 @@ impl PlayerApp {
         rect
     }
 
+    /// Keeps the visualization built for the video area's shape: after a resize, the graph is
+    /// rebuilt once the size has stayed put for a moment (rebuilding restarts the audio chain).
+    fn follow_video_area(&mut self, ctx: &egui::Context, rect: Rect) {
+        let ppp = ctx.pixels_per_point();
+        let area = (rect.width() * ppp, rect.height() * ppp);
+        self.vis_area = Some(area);
+        if std::mem::take(&mut self.vis_deferred) {
+            self.apply_visualization();
+            return;
+        }
+        let (Some(current), true) = (self.vis_size, self.visualizing) else {
+            self.vis_pending = None;
+            return;
+        };
+        let wanted = self.settings.visualization.size_for(area);
+        let aspect = |(w, h): (u32, u32)| w as f32 / h as f32;
+        let area = |(w, h): (u32, u32)| (w * h) as f32;
+        let changed = (aspect(wanted) / aspect(current) - 1.0).abs() > 0.02
+            || (area(wanted) / area(current) - 1.0).abs() > 0.15;
+        if !changed {
+            self.vis_pending = None;
+            return;
+        }
+        let now = Instant::now();
+        let due = match self.vis_pending {
+            Some((size, due)) if size == wanted => due,
+            _ => now + Duration::from_millis(350),
+        };
+        self.vis_pending = Some((wanted, due));
+        if now >= due {
+            self.apply_visualization();
+        } else {
+            ctx.request_repaint_after(due - now);
+        }
+    }
+
     fn paint_video(&mut self, ui: &mut Ui, rect: Rect, frame: &mut eframe::Frame) {
         use eframe::glow::HasContext;
         let Some(render) = self.render.clone() else { return };
         let surface = self.surface.clone();
+        let effect = if self.visualizing { self.settings.visualization.effect() } else { None };
+        // Paused: the effect holds its last picture instead of animating on every repaint.
+        let paused = self.player.state() != State::Playing;
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
             let viewport = info.viewport_in_pixels();
             let (w, h) = (viewport.width_px.max(1), viewport.height_px.max(1));
@@ -956,7 +1467,17 @@ impl PlayerApp {
                     gl.bind_texture(glow::TEXTURE_2D, None);
                     surface.size = (w, h);
                 }
-                render.render(surface.fbo.0.get() as i32, w, h, false);
+                let output = surface.fbo;
+                // WMP-style effects: mpv draws the seed, the feedback pass draws the picture.
+                let feedback = effect.and_then(|e| surface.feedback.get(gl).map(|f| (e, f)));
+                match feedback.and_then(|(e, f)| f.seed_framebuffer(gl, w, h).map(|seed| (e, f, seed))) {
+                    Some((effect, feedback, _)) if paused => feedback.hold(gl, effect, output),
+                    Some((effect, feedback, seed)) => {
+                        render.render(seed.0.get() as i32, w, h, false);
+                        feedback.run(gl, effect, output);
+                    }
+                    None => render.render(output.0.get() as i32, w, h, false),
+                }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer_from_id(previous));
             }
         });
@@ -981,7 +1502,10 @@ impl PlayerApp {
                     .fill(Color32::from_black_alpha(160))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(10, 5))
-                    .show(ui, |ui| ui.label(RichText::new(text).color(Color32::WHITE).strong().size(15.0)));
+                    .show(ui, |ui| {
+                        // One line: the area would otherwise wrap to the width of an earlier, shorter message.
+                        ui.add(egui::Label::new(RichText::new(text).color(Color32::WHITE).strong().size(15.0)).extend())
+                    });
             });
         ctx.request_repaint_after(Duration::from_millis(200));
     }
@@ -1025,6 +1549,8 @@ enum Glyph {
     StepBack,
     StepForward,
     Playlist,
+    /// Always on Top; `true` when pinned.
+    Pin(bool),
     /// 0 = muted, 1..=3 = number of sound waves.
     Speaker(u8),
 }
@@ -1067,6 +1593,24 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, color: Color32) {
                 Shape::rect_filled(Rect::from_min_max(Pos2::new(c.x - 6.0, y - 0.9), Pos2::new(c.x + 6.0, y + 0.9)), 0.0, color)
             })
             .collect(),
+        Glyph::Pin(pinned) => {
+            // Push pin, tilted when off and upright when pinned.
+            let (dx, dy) = if pinned { (0.0, 1.0) } else { (0.55, 0.85) };
+            let axis = Vec2::new(dx, dy);
+            let side = Vec2::new(axis.y, -axis.x);
+            let head = c - axis * 4.0;
+            let stroke = Stroke::new(1.6, color);
+            vec![
+                Shape::convex_polygon(
+                    vec![head - axis * 3.0 - side * 2.5, head - axis * 3.0 + side * 2.5,
+                         head + axis * 1.5 + side * 2.0, head + axis * 1.5 - side * 2.0],
+                    color,
+                    Stroke::NONE,
+                ),
+                Shape::line_segment([head + axis * 1.5 - side * 4.5, head + axis * 1.5 + side * 4.5], stroke),
+                Shape::line_segment([head + axis * 1.5, head + axis * 8.5], Stroke::new(1.2, color)),
+            ]
+        }
         Glyph::Speaker(level) => {
             let x = c.x - 7.0;
             let mut v = vec![

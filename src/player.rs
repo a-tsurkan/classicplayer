@@ -95,6 +95,8 @@ pub struct Player {
     paused: bool,
     stopped: bool,
     eof_handled: bool,
+    /// mpv's own user agent, restored after an IPTV channel that set another.
+    default_user_agent: Option<String>,
 }
 
 impl Player {
@@ -176,6 +178,7 @@ impl Player {
             paused: false,
             stopped: false,
             eof_handled: false,
+            default_user_agent: None,
         })
     }
 
@@ -275,7 +278,14 @@ impl Player {
 
     // ---- opening ----
 
-    pub fn open(&mut self, source: &str, start_at: f64) {
+    /// `user_agent` / `referrer`: HTTP headers an IPTV playlist asks for (mpv's defaults otherwise).
+    pub fn open(&mut self, source: &str, start_at: f64, user_agent: Option<&str>, referrer: Option<&str>) {
+        if self.default_user_agent.is_none() {
+            self.default_user_agent = Some(self.mpv.get_str("user-agent").unwrap_or_default());
+        }
+        let default_agent = self.default_user_agent.clone().unwrap_or_default();
+        self.mpv.set_str("user-agent", user_agent.unwrap_or(&default_agent));
+        self.mpv.set_str("referrer", referrer.unwrap_or(""));
         self.source = Some(source.to_owned());
         self.ready = false;
         self.stopped = false;

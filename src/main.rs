@@ -6,6 +6,8 @@ mod app;
 mod cli;
 mod commands;
 mod dialogs;
+mod epg;
+mod feedback;
 mod formats;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -45,6 +47,18 @@ fn main() -> eframe::Result {
         .with_min_inner_size([320.0, 200.0])
         .with_title("ClassicPlayer")
         .with_drag_and_drop(true);
+    // Window / taskbar icon. macOS takes it from the app bundle: an empty icon stops eframe from
+    // replacing the Dock icon with its own logo at startup.
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_icon(egui::IconData::default());
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(icon) = image::load_from_memory(include_bytes!("../packaging/linux/classicplayer.png")) {
+        let icon = icon.into_rgba8();
+        let (width, height) = icon.dimensions();
+        viewport = viewport.with_icon(egui::IconData { rgba: icon.into_raw(), width, height });
+    }
     let settings = settings::Settings::load();
     if settings.remember_window {
         if let Some([x, y, w, h]) = settings.window {

@@ -89,7 +89,8 @@ impl PlayerApp {
         let Some(mut text) = self.dialogs.url.take() else { return };
         let (mut open, mut close, mut go, mut append) = (true, false, false, false);
         window("Open URL").resizable(false).open(&mut open).show(ctx, |ui| {
-            ui.label("Address (http, https, HLS, rtmp, rtsp …; video sites need yt-dlp):");
+            ui.label("Address (http, https, HLS, rtmp, rtsp …; video sites need yt-dlp).");
+            ui.label("An IPTV playlist (m3u) link opens as a channel list.");
             let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(460.0).hint_text("https://…"));
             field.request_focus();
             if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {

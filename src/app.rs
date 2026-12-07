@@ -10,11 +10,12 @@ use eframe::glow::{self, HasContext};
 
 use crate::cli::CliOptions;
 use crate::commands::{Cmd, Keymap};
+use crate::epg;
 use crate::media;
 use crate::mpv::RenderContext;
 use crate::player::{LoopMode, Notice, Player, State};
 use crate::playlist::{self, Playlist};
-use crate::settings::{Favorite, OnTop, Settings, TitleStyle, ZoomOnOpen};
+use crate::settings::{Favorite, FavoriteChannel, OnTop, Settings, TitleStyle, ZoomOnOpen};
 use crate::system::{self, AfterPlayback};
 use crate::thumbnails;
 use crate::visualizer::Visualization;
@@ -76,6 +77,8 @@ pub(crate) struct Surface {
     pub texture: glow::Texture,
     pub fbo: glow::Framebuffer,
     pub size: (i32, i32),
+    /// GPU effects of the Windows Media Player–style visualizations.
+    pub feedback: crate::feedback::Slot,
 }
 
 pub(crate) struct GotoState {
@@ -122,6 +125,35 @@ pub(crate) struct VideoState {
 pub(crate) const COLOR_NAMES: [(&str, &str); 5] =
     [("Brightness", "brightness"), ("Contrast", "contrast"), ("Hue", "hue"), ("Saturation", "saturation"), ("Gamma", "gamma")];
 
+/// Where a channel's archive mode comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ArchiveOrigin {
+    Playlist,
+    Manual,
+    Guessed,
+}
+
+/// A programme playing from the archive: channel (playlist index) and the programme's span.
+#[derive(Clone, Debug)]
+pub(crate) struct Archive {
+    pub index: usize,
+    pub start: i64,
+    pub stop: i64,
+    pub title: String,
+    /// Seconds into the programme the stream starts at (when the archive cannot seek itself).
+    pub offset: f64,
+}
+
+/// A playlist downloaded in the background (see `PlayerApp::open`).
+struct PlaylistJob {
+    entries: Vec<playlist::Entry>,
+    epg: Vec<String>,
+    /// The playlist addresses that were read (for Recent Files).
+    lists: Vec<String>,
+    errors: Vec<String>,
+    append: bool,
+}
+
 pub struct PlayerApp {
     pub(crate) player: Player,
     pub(crate) render: Option<Arc<RenderContext>>,
@@ -145,14 +177,26 @@ pub struct PlayerApp {
     pub(crate) after_once: Option<AfterPlayback>,
 
     pub(crate) fullscreen: bool,
+    /// When full screen was last switched: clicks on the picture are ignored for a moment, since
+    /// the window transition delivers a stray click that would pause or leave full screen again.
+    pub(crate) fullscreen_switched: Option<Instant>,
     pub(crate) osd: Option<(String, Instant)>,
     pub(crate) status_override: Option<String>,
     pub(crate) seek_drag: Option<f64>,
     pub(crate) scroll_playlist: bool,
     pub(crate) playlist_selection: Option<usize>,
+    /// Playlist search text and IPTV group shown.
+    pub(crate) playlist_filter: String,
+    pub(crate) playlist_group: Option<String>,
+    /// Rows the playlist panel shows, for (revision, search, group).
+    pub(crate) playlist_view: ((u64, String, Option<String>, bool, u64), Vec<usize>),
+    /// Channel the guide panel showed last (a new one starts at today, scrolled to "now").
+    pub(crate) guide_channel: Option<usize>,
     /// Window size minus video size: what menus and panels take.
     pub(crate) chrome: Vec2,
     pub(crate) controls_height: f32,
+    /// Full screen: where the sliding playlist (and guide) was shown last frame, while shown.
+    pub(crate) fs_side: Option<egui::Rect>,
     pub(crate) stats_cache: (Option<Instant>, Vec<(&'static str, String)>),
     pub(crate) info_cache: (Option<Instant>, Vec<(&'static str, String)>),
     pub(crate) window_rect: Option<egui::Rect>,
@@ -165,6 +209,20 @@ pub struct PlayerApp {
     failures: usize,
     thumbs: Option<thumbnails::Progress>,
     copy_job: Option<mpsc::Receiver<Result<String, String>>>,
+    playlist_job: Option<mpsc::Receiver<PlaylistJob>>,
+    guide_job: Option<mpsc::Receiver<Result<epg::Guide, String>>>,
+    /// Program guide of the IPTV playlist.
+    pub(crate) guide: Option<epg::Guide>,
+    pub(crate) guide_loading: bool,
+    pub(crate) guide_error: Option<String>,
+    /// Day shown in the guide panel (0 = today) and whether it should scroll to the programme on air.
+    pub(crate) guide_day: i64,
+    pub(crate) guide_scroll: bool,
+    /// A past programme playing from the provider's archive instead of the live channel.
+    pub(crate) archive: Option<Archive>,
+    /// Playlist filter: favorite channels only.
+    pub(crate) playlist_favorites: bool,
+    pub(crate) favorites_revision: u64,
     start_paused: bool,
     /// `--start` from the command line, for the first file.
     start_at: Option<f64>,
@@ -172,6 +230,15 @@ pub struct PlayerApp {
     pending_minimize: bool,
     /// A music visualization is replacing the (missing) video.
     pub(crate) visualizing: bool,
+    /// Video area in physical pixels (the visualization is built for its shape); `None` until
+    /// the first frame has laid it out.
+    pub(crate) vis_area: Option<(f32, f32)>,
+    /// A visualization waits for that first layout, so it is not built twice.
+    pub(crate) vis_deferred: bool,
+    /// Size the current visualization graph was built for.
+    pub(crate) vis_size: Option<(u32, u32)>,
+    /// A rebuild for a new window size, due once the size stops changing.
+    pub(crate) vis_pending: Option<((u32, u32), Instant)>,
 }
 
 impl PlayerApp {
@@ -206,7 +273,7 @@ impl PlayerApp {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer_from_id(previous));
-            Surface { texture, fbo, size: (16, 16) }
+            Surface { texture, fbo, size: (16, 16), feedback: Default::default() }
         };
 
         player.set_volume(settings.volume.unwrap_or(0.8));
@@ -245,13 +312,19 @@ impl PlayerApp {
             ab: (None, None),
             after_once: cli.after,
             fullscreen: false,
+            fullscreen_switched: None,
             osd: None,
             status_override: None,
             seek_drag: None,
             scroll_playlist: false,
             playlist_selection: None,
+            playlist_filter: String::new(),
+            playlist_group: None,
+            playlist_view: ((u64::MAX, String::new(), None, false, 0), Vec::new()),
+            guide_channel: None,
             chrome: Vec2::new(0.0, 90.0),
             controls_height: 70.0,
+            fs_side: None,
             stats_cache: (None, Vec::new()),
             info_cache: (None, Vec::new()),
             window_rect: None,
@@ -263,11 +336,25 @@ impl PlayerApp {
             failures: 0,
             thumbs: None,
             copy_job: None,
+            playlist_job: None,
+            guide_job: None,
+            guide: None,
+            guide_loading: false,
+            guide_error: None,
+            guide_day: 0,
+            guide_scroll: true,
+            archive: None,
+            playlist_favorites: false,
+            favorites_revision: 0,
             start_paused: cli.paused,
             start_at: cli.start,
             pending_fullscreen: cli.fullscreen,
             pending_minimize: cli.minimized,
             visualizing: false,
+            vis_area: None,
+            vis_deferred: false,
+            vis_size: None,
+            vis_pending: None,
         };
         app.apply_sub_style();
         if app.settings.normalize {
@@ -342,19 +429,79 @@ impl PlayerApp {
     // ------------------------------------------------------------------ opening
 
     pub fn open(&mut self, sources: Vec<String>, append: bool) {
+        // Playlists on the web (IPTV) are downloaded in the background first.
+        if sources.iter().any(|s| media::is_remote_playlist(s)) {
+            let (tx, rx) = mpsc::channel();
+            let urls = sources.clone();
+            std::thread::spawn(move || {
+                let mut entries = Vec::new();
+                let mut errors = Vec::new();
+                let mut lists = Vec::new();
+                let mut epg = Vec::new();
+                for s in urls {
+                    if !media::is_remote_playlist(&s) {
+                        entries.push(playlist::Entry::plain(s));
+                        continue;
+                    }
+                    match playlist::fetch(&s) {
+                        Ok(Some(list)) => {
+                            entries.extend(list.entries);
+                            epg.extend(list.epg);
+                            lists.push(s);
+                        }
+                        // An HLS stream: mpv plays the address itself.
+                        Ok(None) => entries.push(playlist::Entry::plain(s)),
+                        // A .m3u8 address mpv may still open (it can send other headers).
+                        Err(_) if s.to_ascii_lowercase().split('?').next().is_some_and(|p| p.ends_with(".m3u8")) => {
+                            entries.push(playlist::Entry::plain(s))
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", media::display_name(&s))),
+                    }
+                }
+                let _ = tx.send(PlaylistJob { entries, epg, lists, errors, append });
+            });
+            self.playlist_job = Some(rx);
+            self.force_osd("Loading playlist…");
+            return;
+        }
         // Playlist files expand into their entries.
-        let mut expanded_sources = Vec::new();
+        let mut entries = Vec::new();
+        let mut epg = Vec::new();
+        let mut lists = Vec::new();
         for s in sources {
             if media::is_playlist_file(&s) {
                 match playlist::load(Path::new(&s)) {
-                    Ok(entries) => expanded_sources.extend(entries),
+                    Ok(Some(list)) => {
+                        entries.extend(list.entries);
+                        epg.extend(list.epg);
+                        lists.push(s.clone());
+                    }
+                    Ok(None) => entries.push(playlist::Entry::plain(s)),
                     Err(e) => self.status_override = Some(format!("Cannot read playlist: {e}")),
                 }
             } else {
-                expanded_sources.push(s);
+                entries.push(playlist::Entry::plain(s));
             }
         }
-        let sources = expanded_sources;
+        self.open_entries(entries, epg, append);
+        // Recent Files reopens the playlist (its channels themselves are not listed there).
+        if !lists.is_empty() {
+            for list in lists {
+                self.settings.add_recent(&list);
+            }
+            self.settings.save();
+        }
+    }
+
+    fn open_entries(&mut self, entries: Vec<playlist::Entry>, epg: Vec<String>, append: bool) {
+        let mut meta = Vec::new();
+        let mut sources = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.meta != playlist::Meta::default() {
+                meta.push((entry.source.clone(), entry.meta));
+            }
+            sources.push(entry.source);
+        }
         let expanded = media::expand(&sources);
         let (subs, files): (Vec<String>, Vec<String>) = expanded.into_iter().partition(|s| media::is_subtitle(s));
         if files.is_empty() {
@@ -372,6 +519,8 @@ impl PlayerApp {
             let first = self.playlist.len();
             self.show_osd(format!("Added {} to playlist", files.len()));
             self.playlist.append(files);
+            self.playlist.add_meta(meta);
+            self.add_epg(epg);
             if !self.has_media() {
                 self.play_index(first);
             }
@@ -386,6 +535,9 @@ impl PlayerApp {
             self.play_index(index);
         } else {
             self.playlist.set(files);
+            self.playlist.add_meta(meta);
+            self.guide = None;
+            self.add_epg(epg);
             self.play_index(0);
         }
         for sub in &subs {
@@ -400,6 +552,9 @@ impl PlayerApp {
 
     fn play_source(&mut self, index: usize, source: &str, start: Option<f64>) {
         self.save_resume();
+        self.archive = None;
+        self.guide_day = 0;
+        self.guide_scroll = true;
         self.playlist.current = Some(index);
         self.scroll_playlist = true;
         self.sized_for_current = false;
@@ -408,20 +563,274 @@ impl PlayerApp {
         self.ab = (None, None);
         let resume = if self.settings.remember_position { self.settings.resume.get(source).copied() } else { None };
         let start = start.or(self.start_at.take()).or(resume);
-        self.player.open(source, start.unwrap_or(0.0));
+        let meta = self.playlist.meta_of(source).cloned().unwrap_or_default();
+        self.player.open(source, start.unwrap_or(0.0), meta.user_agent.as_deref(), meta.referrer.as_deref());
         if self.start_paused {
             self.start_paused = false;
             self.player.pause();
         }
         if let Some(t) = resume {
             self.show_osd(format!("Resumed at {}", format_time(t)));
+        } else if let Some(now) = self.programme_now(index) {
+            self.show_osd(format!("{} — {}", self.playlist.title(source), now.title));
         }
-        self.settings.add_recent(source);
+        // An IPTV channel is reopened through its playlist (which Recent Files keeps instead).
+        if !(media::is_url(source) && self.playlist.meta_of(source).is_some_and(|m| m.title.is_some())) {
+            self.settings.add_recent(source);
+        }
         self.settings.save();
+    }
+
+    // ------------------------------------------------------------------ IPTV: guide, archive, favorites
+
+    fn add_epg(&mut self, urls: Vec<String>) {
+        let before = self.playlist.epg_urls.len();
+        for url in urls {
+            if !self.playlist.epg_urls.contains(&url) {
+                self.playlist.epg_urls.push(url);
+            }
+        }
+        if self.playlist.epg_urls.len() > before || self.guide.is_none() {
+            self.load_guide();
+        }
+    }
+
+    /// Guide addresses: the playlist's and the one set in the guide panel.
+    fn guide_urls(&self) -> Vec<String> {
+        let mut urls = self.playlist.epg_urls.clone();
+        for url in self.settings.epg_url.split(',').map(str::trim).filter(|u| !u.is_empty()) {
+            if !urls.iter().any(|u| u == url) {
+                urls.push(url.to_owned());
+            }
+        }
+        urls
+    }
+
+    /// (Re)loads the program guide for the channels in the playlist, in the background.
+    pub(crate) fn load_guide(&mut self) {
+        let urls = self.guide_urls();
+        let mut wanted = epg::Wanted::default();
+        for meta in self.playlist.meta.values() {
+            wanted.add(meta);
+        }
+        if urls.is_empty() || wanted.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(epg::load(&urls, &wanted));
+        });
+        self.guide_job = Some(rx);
+        self.guide_loading = true;
+        self.guide_error = None;
+    }
+
+    pub(crate) fn programmes(&self, index: usize) -> Option<&[epg::Programme]> {
+        let meta = self.playlist.meta_of(self.playlist.items.get(index)?)?;
+        self.guide.as_ref()?.find(meta)
+    }
+
+    pub(crate) fn programme_now(&self, index: usize) -> Option<&epg::Programme> {
+        epg::Guide::now(self.programmes(index)?, epg::now())
+    }
+
+    /// A channel's m3u data with the archive mode in effect: chosen by hand for its server, from
+    /// the playlist, or guessed from the address.
+    pub(crate) fn channel_meta(&self, source: &str) -> (playlist::Meta, Option<ArchiveOrigin>) {
+        let mut meta = self.playlist.meta_of(source).cloned().unwrap_or_default();
+        if let Some(chosen) = epg::host(source).and_then(|h| self.settings.archive_modes.get(&h)) {
+            if chosen.mode == "off" {
+                meta.catchup = None;
+                return (meta, None);
+            }
+            meta.catchup = Some(chosen.mode.clone());
+            meta.catchup_days = Some(chosen.days.max(1));
+            return (meta, Some(ArchiveOrigin::Manual));
+        }
+        if meta.catchup.is_some() {
+            return (meta, Some(ArchiveOrigin::Playlist));
+        }
+        if let Some(mode) = epg::guess_catchup(source) {
+            meta.catchup = Some(mode.into());
+            meta.catchup_days = meta.catchup_days.or(Some(7));
+            return (meta, Some(ArchiveOrigin::Guessed));
+        }
+        (meta, None)
+    }
+
+    /// Plays `[start, stop)` of channel `index` from the provider's archive, `offset` seconds in.
+    pub(crate) fn play_archive(&mut self, index: usize, start: i64, stop: i64, title: &str, offset: f64) {
+        let Some(source) = self.playlist.items.get(index).cloned() else { return };
+        let (meta, _) = self.channel_meta(&source);
+        let now = epg::now();
+        let from = start + offset as i64;
+        // A programme still on air is recorded up to now.
+        let end = stop.min(now).max(from + 60);
+        let Some(url) = epg::archive_url(&source, &meta, from, end, now) else {
+            self.force_osd("This channel has no archive");
+            return;
+        };
+        self.save_resume();
+        self.playlist.current = Some(index);
+        self.sized_for_current = false;
+        self.visualizing = false;
+        self.status_override = None;
+        self.ab = (None, None);
+        self.player.open(&url, 0.0, meta.user_agent.as_deref(), meta.referrer.as_deref());
+        self.archive = Some(Archive { index, start, stop, title: title.to_owned(), offset: offset.floor() });
+        if offset < 1.0 {
+            self.force_osd(format!("Archive: {} {}", epg::clock(start), title));
+        }
+    }
+
+    /// After an archived programme: the next one, or the live channel once the archive catches up.
+    fn archive_continue(&mut self) {
+        let Some(archive) = self.archive.clone() else { return };
+        let now = epg::now();
+        let next = self
+            .programmes(archive.index)
+            .and_then(|list| list.iter().find(|p| p.start >= archive.stop).cloned());
+        match next {
+            Some(p) if p.stop < now => self.play_archive(archive.index, p.start, p.stop, &p.title, 0.0),
+            _ => self.play_index(archive.index),
+        }
+    }
+
+    /// A live channel with an archive: (channel, programme start, stop, title) the seek bar spans,
+    /// so it can rewind into the archive. Without a guide, the current hour.
+    fn live_span(&self) -> Option<(usize, i64, i64, String)> {
+        if self.archive.is_some() || !self.has_media() {
+            return None;
+        }
+        let index = self.playlist.current?;
+        let source = self.playlist.items.get(index)?;
+        if !media::is_url(source) || self.player.source.as_deref() != Some(source.as_str()) {
+            return None;
+        }
+        let (meta, origin) = self.channel_meta(source);
+        origin?;
+        if epg::archive_days(&meta) == 0 {
+            return None;
+        }
+        let now = epg::now();
+        Some(match self.programme_now(index) {
+            Some(p) => (index, p.start, p.stop, p.title.clone()),
+            None => {
+                let start = now - now.rem_euclid(3600);
+                (index, start, start + 3600, String::new())
+            }
+        })
+    }
+
+    /// The seek bar follows the programme for an archive or a live channel with an archive.
+    fn programme_timeline(&self) -> bool {
+        self.archive.is_some() || self.live_span().is_some()
+    }
+
+    /// (position, duration) for the seek bar and the status bar.
+    pub(crate) fn timeline(&self) -> (f64, f64) {
+        if let Some(a) = &self.archive {
+            return (a.offset + self.player.position, (a.stop - a.start) as f64);
+        }
+        if let Some((_, start, stop, _)) = self.live_span() {
+            return ((epg::now() - start) as f64, (stop - start) as f64);
+        }
+        (self.player.position, self.player.duration)
+    }
+
+    /// Seek bar seek; `precise` once the drag ends. In a programme: inside a seekable archive
+    /// stream mpv seeks, otherwise the archive is reopened at that minute; reaching "now" goes live.
+    pub(crate) fn seek_timeline(&mut self, t: f64, precise: bool) {
+        let now = epg::now();
+        if let Some(a) = self.archive.clone() {
+            let t = t.max(0.0);
+            if a.start + t as i64 >= now - 15 {
+                if precise {
+                    self.play_index(a.index);
+                }
+            } else if self.player.duration > 0.0 && t >= a.offset {
+                self.player.seek_to(t - a.offset, precise);
+            } else if precise {
+                self.play_archive(a.index, a.start, a.stop, &a.title, t);
+            }
+            return;
+        }
+        if let Some((index, start, stop, title)) = self.live_span() {
+            if precise && start + (t.max(0.0) as i64) < now - 15 {
+                self.play_archive(index, start, stop, &title, t.max(0.0));
+            }
+            return;
+        }
+        self.player.seek_to(t, precise);
+    }
+
+    /// An IPTV channel list (groups, a guide or archive): the guide panel and favorites apply.
+    pub(crate) fn is_iptv(&self) -> bool {
+        !self.playlist.groups.is_empty()
+            || !self.playlist.epg_urls.is_empty()
+            || self.guide.is_some()
+            || self.playlist.current_item().is_some_and(|s| {
+                media::is_url(s) && self.playlist.meta_of(s).is_some_and(|m| m.title.is_some())
+            })
+    }
+
+    /// The name of what is playing: the channel (and archived programme) or the file.
+    pub(crate) fn source_title(&self) -> Option<String> {
+        if let Some(a) = &self.archive {
+            let channel = self.playlist.items.get(a.index).map(|s| self.playlist.title(s)).unwrap_or_default();
+            return Some(format!("{channel} — {} {}", epg::clock(a.start), a.title));
+        }
+        self.player.source.as_deref().map(|s| self.playlist.title(s))
+    }
+
+    /// How a channel is recognized in another playlist: its `tvg-id`, else its name.
+    pub(crate) fn channel_key(&self, source: &str) -> String {
+        match self.playlist.meta_of(source) {
+            Some(m) if m.tvg_id.is_some() => format!("id:{}", m.tvg_id.as_deref().unwrap_or("").to_lowercase()),
+            Some(m) if m.title.is_some() => format!("name:{}", epg::normalize(m.title.as_deref().unwrap_or(""))),
+            _ => source.to_owned(),
+        }
+    }
+
+    pub(crate) fn is_favorite_channel(&self, source: &str) -> bool {
+        let key = self.channel_key(source);
+        self.settings.favorite_channels.iter().any(|f| f.key == key)
+    }
+
+    pub(crate) fn toggle_favorite_channel(&mut self, source: &str) {
+        let key = self.channel_key(source);
+        let title = self.playlist.title(source);
+        if let Some(pos) = self.settings.favorite_channels.iter().position(|f| f.key == key) {
+            self.settings.favorite_channels.remove(pos);
+            self.show_osd(format!("Removed from favorite channels: {title}"));
+        } else {
+            self.settings.favorite_channels.push(FavoriteChannel { key, title: title.clone(), source: source.to_owned() });
+            self.show_osd(format!("Added to favorite channels: {title}"));
+        }
+        self.favorites_revision += 1;
+        self.settings.save();
+    }
+
+    /// Plays a favorite channel: from the open playlist (with its name, headers and guide) when it
+    /// is there, otherwise by its saved address.
+    pub(crate) fn open_favorite_channel(&mut self, favorite: &FavoriteChannel) {
+        let index = (0..self.playlist.len()).find(|&i| self.channel_key(&self.playlist.items[i]) == favorite.key);
+        match index {
+            Some(i) => self.play_index(i),
+            None => {
+                self.playlist.set(vec![favorite.source.clone()]);
+                self.playlist.add_meta([(
+                    favorite.source.clone(),
+                    playlist::Meta { title: Some(favorite.title.clone()), ..Default::default() },
+                )]);
+                self.play_index(0);
+            }
+        }
     }
 
     pub(crate) fn close_media(&mut self) {
         self.save_resume();
+        self.archive = None;
         self.player.close();
         self.playlist.current = None;
         self.status_override = None;
@@ -430,6 +839,9 @@ impl PlayerApp {
 
     fn save_resume(&mut self) {
         let Some(source) = self.player.source.clone() else { return };
+        if self.archive.is_some() {
+            return;
+        }
         if !self.player.ready || !self.settings.remember_position {
             return;
         }
@@ -501,7 +913,7 @@ impl PlayerApp {
             .add_filter("PLS playlist", &["pls"])
             .add_filter("MPC-HC playlist", &["mpcpl"]);
         if let Some(path) = dialog.save_file() {
-            match playlist::save(&path, &self.playlist.items) {
+            match playlist::save(&path, &self.playlist.items, &self.playlist.meta, &self.playlist.epg_urls) {
                 Ok(()) => self.show_osd(format!("Saved: {}", media::display_name(&path.to_string_lossy()))),
                 Err(e) => self.status_override = Some(format!("Cannot save playlist: {e}")),
             }
@@ -665,6 +1077,11 @@ impl PlayerApp {
 
     fn jump(&mut self, delta: f64) {
         if !self.has_media() {
+            return;
+        }
+        if self.programme_timeline() {
+            let (position, _) = self.timeline();
+            self.seek_timeline((position + delta).max(0.0), true);
             return;
         }
         self.player.seek_by(delta);
@@ -941,15 +1358,40 @@ impl PlayerApp {
     }
 
     pub(crate) fn next_file(&mut self) {
-        if let Some(i) = self.playlist.next_index(self.player.loop_mode == LoopMode::Playlist) {
+        let next = self.step_in_group(1).or_else(|| self.playlist.next_index(self.player.loop_mode == LoopMode::Playlist));
+        if let Some(i) = next {
             self.play_index(i);
         }
     }
 
     pub(crate) fn previous_file(&mut self) {
-        if let Some(i) = self.playlist.previous_index(self.player.loop_mode == LoopMode::Playlist) {
+        let previous =
+            self.step_in_group(-1).or_else(|| self.playlist.previous_index(self.player.loop_mode == LoopMode::Playlist));
+        if let Some(i) = previous {
             self.play_index(i);
         }
+    }
+
+    /// With an IPTV group chosen in the playlist, next/previous zap through that group's channels.
+    fn step_in_group(&self, delta: isize) -> Option<usize> {
+        let current = self.playlist.current?;
+        if self.playlist.shuffle {
+            return None;
+        }
+        let channels: Vec<usize> = if self.playlist_favorites {
+            if !self.is_favorite_channel(&self.playlist.items[current]) {
+                return None;
+            }
+            (0..self.playlist.len()).filter(|&i| self.is_favorite_channel(&self.playlist.items[i])).collect()
+        } else {
+            let group = self.playlist_group.as_deref()?;
+            if self.playlist.group_of(current) != Some(group) {
+                return None;
+            }
+            (0..self.playlist.len()).filter(|&i| self.playlist.group_of(i) == Some(group)).collect()
+        };
+        let pos = channels.iter().position(|&i| i == current)? as isize;
+        Some(channels[(pos + delta).rem_euclid(channels.len() as isize) as usize])
     }
 
     /// Page Down: next chapter if there is one, otherwise next file (as in MPC).
@@ -1012,7 +1454,32 @@ impl PlayerApp {
     // ------------------------------------------------------------------ window
 
     pub(crate) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen {
+            // macOS refuses full screen to a window that floats on every Space (see `set_on_top`);
+            // `update_window` puts "on top" back once the window has left full screen.
+            self.set_on_top(ctx, false);
+        }
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!self.fullscreen));
+        self.fullscreen_switched = Some(Instant::now());
+    }
+
+    fn set_on_top(&mut self, ctx: &egui::Context, top: bool) {
+        if top == self.window_on_top {
+            return;
+        }
+        self.window_on_top = top;
+        #[cfg(target_os = "macos")]
+        crate::macos::follow_all_spaces(top);
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+    }
+
+    /// Whether a click on the picture right now belongs to a full screen transition.
+    pub(crate) fn fullscreen_settling(&self) -> bool {
+        self.fullscreen_switched.is_some_and(|t| t.elapsed() < Duration::from_millis(600))
     }
 
     /// Resize the window so the video is shown at `scale` (1.0 = one video pixel per point).
@@ -1058,9 +1525,18 @@ impl PlayerApp {
         let audio = self.player.tracks_of("audio");
         let aid = audio.iter().find(|t| t.selected).or(audio.first()).map(|t| t.id);
         let graph = match aid {
-            Some(aid) if self.player.ready && !self.player.has_real_video() => self.settings.visualization.graph(aid),
+            Some(aid) if self.player.ready && !self.player.has_real_video() => {
+                let Some(area) = self.vis_area else {
+                    self.vis_deferred = true;
+                    return;
+                };
+                let size = self.settings.visualization.size_for(area);
+                self.vis_size = Some(size);
+                self.settings.visualization.graph(aid, size)
+            }
             _ => None,
         };
+        self.vis_pending = None;
         match graph {
             Some(graph) => {
                 self.player.mpv.set_str("file-local-options/lavfi-complex", &graph);
@@ -1173,8 +1649,23 @@ impl PlayerApp {
             ToggleStats => self.toggle_view(|s| &mut s.show_stats),
             ToggleStatus => self.toggle_view(|s| &mut s.show_status),
             TogglePlaylist => {
-                self.toggle_view(|s| &mut s.show_playlist);
+                if self.fullscreen {
+                    // In full screen the playlist is pinned beside the picture or slides in from
+                    // the right edge (MPC's "Hide the playlist in full screen" is the same switch).
+                    let pinned = self.settings.show_playlist && !self.settings.hide_playlist_fullscreen;
+                    if !pinned {
+                        self.settings.show_playlist = true;
+                    }
+                    self.settings.hide_playlist_fullscreen = pinned;
+                    self.settings.save();
+                } else {
+                    self.toggle_view(|s| &mut s.show_playlist);
+                }
                 self.scroll_playlist = true;
+            }
+            ToggleGuide => {
+                self.toggle_view(|s| &mut s.show_guide);
+                self.guide_scroll = true;
             }
             PresetMinimal => self.apply_preset(false, false, false, false),
             PresetCompact => self.apply_preset(true, true, true, false),
@@ -1395,6 +1886,10 @@ impl PlayerApp {
                     }
                 }
                 Notice::Ended => self.playback_ended(ctx),
+                Notice::Failed(message) if self.archive.is_some() => {
+                    self.status_override = Some(format!("Archive not available: {message}"));
+                    self.force_osd("This programme is not in the archive");
+                }
                 Notice::Failed(message) => {
                     self.status_override = Some(format!("Cannot play: {message}"));
                     self.force_osd("Cannot play this file");
@@ -1412,6 +1907,10 @@ impl PlayerApp {
     }
 
     fn playback_ended(&mut self, ctx: &egui::Context) {
+        if self.archive.is_some() {
+            self.archive_continue();
+            return;
+        }
         if let Some(source) = self.player.source.clone() {
             self.settings.resume.remove(&source);
             self.settings.save();
@@ -1497,6 +1996,52 @@ impl PlayerApp {
                 Err(mpsc::TryRecvError::Disconnected) => self.thumbs = None,
             }
         }
+        if let Some(rx) = &self.guide_job {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.guide_job = None;
+                    self.guide_loading = false;
+                    match result {
+                        Ok(guide) => {
+                            self.force_osd(format!("Program guide: {} channels", guide.channels()));
+                            self.guide = Some(guide);
+                            self.guide_error = None;
+                            self.guide_scroll = true;
+                        }
+                        Err(e) => self.guide_error = Some(e),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(250)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.guide_job = None;
+                    self.guide_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = &self.playlist_job {
+            match rx.try_recv() {
+                Ok(job) => {
+                    self.playlist_job = None;
+                    if let Some(error) = job.errors.first() {
+                        self.status_override = Some(format!("Cannot load playlist: {error}"));
+                        self.force_osd("Cannot load playlist");
+                    }
+                    let channels = job.entries.len();
+                    if channels > 0 {
+                        self.open_entries(job.entries, job.epg, job.append);
+                        if !job.lists.is_empty() {
+                            self.force_osd(format!("Playlist: {channels} entries"));
+                        }
+                    }
+                    for list in job.lists {
+                        self.settings.add_recent(&list);
+                    }
+                    self.settings.save();
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Disconnected) => self.playlist_job = None,
+            }
+        }
         if let Some(rx) = &self.copy_job {
             match rx.try_recv() {
                 Ok(Ok(name)) => {
@@ -1521,14 +2066,9 @@ impl PlayerApp {
             OnTop::WhilePlaying => state == State::Playing,
             OnTop::WhilePlayingVideo => state == State::Playing && self.player.has_video(),
         };
-        if top != self.window_on_top {
-            self.window_on_top = top;
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            }));
-        }
+        // A full screen window has its Space to itself; "on top" comes back after leaving it.
+        let top = top && !self.fullscreen && !self.pending_fullscreen && !self.fullscreen_settling();
+        self.set_on_top(ctx, top);
         // MPC's "Caption & Menu" toggle hides the title bar too.
         let decorations = self.settings.show_menu || self.fullscreen;
         if decorations != self.decorations {
@@ -1536,7 +2076,7 @@ impl PlayerApp {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(decorations));
         }
         let title = match (self.settings.title_style, self.player.source.as_deref()) {
-            (TitleStyle::FileName, Some(s)) => media::display_name(s),
+            (TitleStyle::FileName, Some(_)) => self.source_title().unwrap_or_default(),
             (TitleStyle::FullPath, Some(s)) => s.to_owned(),
             _ => "ClassicPlayer".into(),
         };
@@ -1570,7 +2110,12 @@ pub(crate) fn track_kind_label(kind: &str) -> &'static str {
 impl eframe::App for PlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if fullscreen != self.fullscreen {
+            // Also when switched by the OS (green button, Esc): see `fullscreen_settling`.
+            self.fullscreen_switched = Some(Instant::now());
+        }
+        self.fullscreen = fullscreen;
         self.handle_notices(&ctx);
         self.handle_dropped_files(&ctx);
         #[cfg(target_os = "macos")]

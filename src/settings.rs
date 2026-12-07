@@ -42,6 +42,22 @@ pub struct Favorite {
     pub position: f64,
 }
 
+/// A favorite IPTV channel: found again in a playlist by `key` (its `tvg-id` or name).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FavoriteChannel {
+    pub key: String,
+    pub title: String,
+    pub source: String,
+}
+
+/// Archive (catch-up) mode chosen by hand for a provider's server.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ArchiveSetting {
+    /// "flussonic", "shift", "xc", or "off".
+    pub mode: String,
+    pub days: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -49,6 +65,11 @@ pub struct Settings {
     pub recent: Vec<String>,
     pub resume: HashMap<String, f64>,
     pub favorites: Vec<Favorite>,
+    pub favorite_channels: Vec<FavoriteChannel>,
+    /// Extra program guide (XMLTV) addresses, comma separated, for playlists that name none.
+    pub epg_url: String,
+    /// Archive modes by server ("host:port"), for playlists that do not name one.
+    pub archive_modes: HashMap<String, ArchiveSetting>,
 
     // View
     pub show_menu: bool,
@@ -58,6 +79,7 @@ pub struct Settings {
     pub show_info: bool,
     pub show_stats: bool,
     pub show_playlist: bool,
+    pub show_guide: bool,
     pub on_top: OnTop,
 
     // Player
@@ -116,6 +138,9 @@ impl Default for Settings {
             recent: Vec::new(),
             resume: HashMap::new(),
             favorites: Vec::new(),
+            favorite_channels: Vec::new(),
+            epg_url: String::new(),
+            archive_modes: HashMap::new(),
             show_menu: true,
             show_seekbar: true,
             show_controls: true,
@@ -123,6 +148,7 @@ impl Default for Settings {
             show_info: false,
             show_stats: false,
             show_playlist: false,
+            show_guide: true,
             on_top: OnTop::Default,
             title_style: TitleStyle::FileName,
             remember_window: false,

@@ -71,6 +71,19 @@ pub fn is_playlist_file(source: &str) -> bool {
     !is_url(source) && ["m3u", "m3u8", "pls", "mpcpl"].contains(&extension(source).as_str())
 }
 
+/// An http(s) address that may be a playlist to download (an IPTV provider's m3u, `get.php?…&type=m3u`).
+/// A `.m3u8` address is usually an HLS stream: the download tells (see `playlist::fetch`).
+pub fn is_remote_playlist(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    let query = lower.split_once('?').map(|(_, q)| q).unwrap_or("");
+    [".m3u", ".m3u8", ".pls"].iter().any(|ext| path.ends_with(ext))
+        || query.split('&').any(|kv| matches!(kv, "type=m3u" | "type=m3u_plus" | "output=m3u" | "output=m3u8"))
+}
+
 /// Video or audio file (what folder scans pick up).
 pub fn is_media(path: &Path) -> bool {
     path.extension()

@@ -182,3 +182,24 @@ pub fn set_default_for(extensions: &[&str], conforming_to: &str) -> (usize, Vec<
     }
     (types.len() - failed.len(), failed)
 }
+
+// ---- Always on Top ----
+
+/// NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary.
+const ON_TOP_BEHAVIOR: usize = (1 << 0) | (1 << 8);
+
+/// With "on top", also show the window on every desktop (Space) and over full-screen apps,
+/// like a picture-in-picture window; the floating level itself is set by winit.
+pub fn follow_all_spaces(on: bool) {
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![objc2::class!(NSApplication), sharedApplication];
+        let windows: Retained<AnyObject> = msg_send![&*app, windows];
+        let count: usize = msg_send![&*windows, count];
+        for i in 0..count {
+            let window: Retained<AnyObject> = msg_send![&*windows, objectAtIndex: i];
+            let behavior: usize = msg_send![&*window, collectionBehavior];
+            let behavior = if on { behavior | ON_TOP_BEHAVIOR } else { behavior & !ON_TOP_BEHAVIOR };
+            let _: () = msg_send![&*window, setCollectionBehavior: behavior];
+        }
+    }
+}
